@@ -15,7 +15,7 @@ På [GitHub Releases](https://github.com/mrswedish/Maskera/releases) finns både
 
 | Version | Innehåll | Länk |
 |---|---|---|
-| **v0.6.0 (`latest`)** | Lager 1–3 + **valbar Helhetsbedömning (Lager 4 / Judge)** med `Gemma 4 E2B` i *Klassificera information* | [Hämta senaste (v0.6.0)](https://github.com/mrswedish/Maskera/releases/latest) |
+| **v0.6.5 (`latest`)** | Windows & macOS (Apple Silicon) · Lager 1–3 + **valbar Helhetsbedömning (Lager 4 / Judge)** med `Gemma 4 E2B` (Metal GPU på macOS), svensk roll-/titeldetektering (`Roll/Titel`) samt skarpare Luhn-/intervallvalidering | [Hämta senaste (v0.6.5)](https://github.com/mrswedish/Maskera/releases/latest) |
 | **v0.5.0 (Utan Judge)** | Lättviktsversion med enbart Lager 1–3 (~318 MB modeller, utan Lager 4 / Judge-funktionen) | [Hämta v0.5.0 (utan Judge)](https://github.com/mrswedish/Maskera/releases/tag/v0.5.0) |
 
 ---
@@ -97,9 +97,11 @@ I detta läge döljs alla maskeringsverktyg och originaltexten visas **helt omas
 | Kortnummer | Lager 1 (Regex + Luhn / SITHS) | Betalkort (`4532-...` med Luhn) samt 16–22-siffriga tjänste-/SITHS-kort (`9752267235710527661`) |
 | E-postadress | Lager 1 (Regex) | Personkopplad e-post (`namn@rjl.se`) skiljs från publika funktionsbrevlådor (`info@`, `kundtjanst@`) vid klassificering |
 | Telefonnummer | Lager 1 (Regex) | Svenska telefonnummer (`+46...`, `070-...`), medan publika servicenummer (`1177`, `0771`, `020`) undantas från gulflaggning |
-| Konto/Giro & IP-adress | Lager 1 (Regex) | IBAN, Bankgiro, Plusgiro samt publika IPv4-adresser (privata nät `10.x`, `192.168.x`, `127.x` filtreras bort) |
+| Konto/Giro & IP-adress | Lager 1 (Regex + Luhn) | IBAN, Bankgiro, Plusgiro (med Luhn-validering och skydd mot intervall som `1-3 år` / `2024-2026`) samt publika IPv4-adresser (privata nät `10.x`, `192.168.x`, `127.x` filtreras bort) |
+| Roll/Titel | Lager 1 (Ordlista + sammansättning) | Svenska yrkesroller, titlar och befattningar (`vårdenhetschef`, `överläkare`, `medicinsk sekreterare`, genitiv- och sammansättningsformer) — aktivt tillval (`+ Roll/Titel`) eller via profilen **Strikt** (`[ROLL A]`) |
 | Person, Organisation, Plats, Tid, Händelse | Lager 2 (BERT NER) | Identifierar namngivna entiteter i svensk löptext (`Anna Lindberg`, `Vårdcentralen Eken`, `Jönköping`) |
 | Semantisk kontext & Informationsnivå | Lager 3 (`EmbeddingGemma 2`) | Vård/hälsa, socialtjänst/lagbrott, upphandling/affärshemligheter, IT-säkerhet, känslig HR (Röd) samt APT-noteringar, utkast och intern planering (Gul) |
+| Helhetsbedömning (Tillval i läge 2) | Lager 4 (`Gemma 4 E2B` / Judge) | Läser dokumentets helhet (inledning, rubriker, avslutning och flaggade stycken) och ger en kort svensk motivering; Lager 1 behåller alltid vetorätt för **Röd** nivå |
 
 ---
 
@@ -138,16 +140,17 @@ Eftersom `info_classification.rs` har en fristående datamodell och beräknar si
 ## Hur fungerar arkitekturen?
 
 ```
-Tauri 2-app (Rust-shell + WebView)
-  └── React 19-gränssnitt (TypeScript, WCAG AA, Ljust/Mörkt tema)
+Tauri 2-app (Rust-shell + WebView · Windows & macOS Apple Silicon)
+  └── React 19-gränssnitt (TypeScript, WCAG 2.2 AA, Ljust/Mörkt tema)
         ├── Läge 1: Avidentifiera för AI (analyze_text + classify_document)
         ├── Läge 2: Klassificera information — Grön / Gul / Röd (classify_information_document)
-        └── Lokala Rust-motorer (invoke + live-events)
-              ├── Lager 1: Förkompilerad Rust Regex-motor (< 1 ms)
+        └── Lokala Rust-motorer (binär IPC + live-events)
+              ├── Lager 1: Förkompilerad Regex- & valideringsmotor i `regex_rules.rs` + rollmotor i `roles.rs` (< 1 ms)
               ├── Lager 2: KBLab/bert-base-swedish-cased-ner via Microsoft ONNX Runtime (`ort`)
               ├── Lager 3a: AI-Gatekeeper i `classifier.rs` (EmbeddingGemma 2, 768d q4 ONNX)
               ├── Lager 3b: Fristående Informationsklassning i `info_classification.rs` (Grön / Gul / Röd)
-              └── Dokumentmotor: Portabel läsning & formateringsbevarande export (.docx, .xlsx, .pdf, .odt, .ods)
+              ├── Lager 4 (Tillval): Lokal Helhetsbedömning / Judge i `info_judge.rs` (Gemma 4 E2B via `llama-cpp-2`, Metal GPU på macOS)
+              └── Dokumentmotor i `documents.rs`: Portabel läsning & formateringsbevarande export (.docx inkl. kommentarer, .xlsx, .pdf, .odt, .ods)
 ```
 
 ### Modeller & lokal lagring (engångsnedladdning eller offline-mapp)
@@ -155,7 +158,7 @@ Tauri 2-app (Rust-shell + WebView)
 Vid **första starten** kontrollerar Maskera om båda AI-modellerna finns lokalt. Om någon saknas visas en **välkomst- och installationsvy med gemensam förloppsindikator (`<progress>`)** som laddar ner och initierar båda modellerna i ett svep (~318 MB totalt). Vid alla efterföljande starter öppnas arbetsytan direkt utan väntetid:
 
 - **Lager 2 (Svensk BERT NER, ~121 MB):** [`psvensk/bert-base-swedish-cased-ner-onnx`](https://huggingface.co/psvensk/bert-base-swedish-cased-ner-onnx)
-- **Lager 3 (EmbeddingGemma 2, ~197 MB):** [`onnx-community/embeddinggemma-300m-ONNX`](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) (`model_q4.onnx`)
+- **Lager 3 (EmbeddingGemma 2, ~197 MB):** [`onnx-community/embeddinggemma-2-ONNX`](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX) (`model_q4.onnx`)
 - **Lager 4 — Tillval i *Klassificera information* (Gemma 4 E2B Judge, ~2,62 GB):** [`unsloth/gemma-4-E2B-it-qat-GGUF`](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF) (`gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`) — laddas **aldrig** ner automatiskt vid start, utan enbart om användaren aktivt bekräftar **Helhetsbedömning (Lager 4)** i vyn *Klassificera information* (och kan tas bort med ett klick i verktygsraden).
 - **Portabel / offline-installation:** Modellerna cachas i användarens lokala appdata-mapp, men kan även läggas i en `models/`-mapp bredvid `Maskera-portabel.exe` (`models/judge/` för Lager 4) eller väljas från valfri mapp/USB-sticka via knappen **Välj lokal modellmapp…** om datorn saknar internetåtkomst.
 
@@ -171,17 +174,26 @@ npm run tauri dev
 ## Bygga fristående app
 
 ```bash
-# Kontrollera frontend + samtliga 9 Rust-tester (inkl. kalibrering av Grön/Gul/Röd & AI-gatekeeper)
+# Kontrollera frontend + snabba Rust-enhetstester
 npm run build
-cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml -- --skip calibrate_
 
-# Visa detaljerade kalibreringsvärden i terminalen
+# Kör samtliga tester inklusive kalibrering av Grön/Gul/Röd & AI-gatekeeper (kräver nedladdad EmbeddingGemma 2)
 cargo test --manifest-path src-tauri/Cargo.toml calibrate_ -- --nocapture
 
-# Bygg release-paket
+# Bygg release-paket (på macOS: MACOSX_DEPLOYMENT_TARGET=11.0 npm run tauri build)
 npm run tauri build
 ```
 
-Vid push till `main` bygger GitHub Actions automatiskt både:
-1. **`Maskera-portabel.exe`** — en fristående fil som kan köras direkt utan installation eller administratörsrättigheter.
-2. **`Maskera-installation`** — vanlig Windows NSIS-installerare (`*-setup.exe`).
+Vid push till `main` bygger GitHub Actions automatiskt paket för både Windows och macOS:
+1. **Windows — `Maskera-portabel.exe`:** Fristående fil som kan köras direkt utan installation eller administratörsrättigheter.
+2. **Windows — `Maskera-installation` (`*-setup.exe`):** Vanlig Windows NSIS-installerare.
+3. **macOS (Apple Silicon) — `Maskera_<version>_aarch64.dmg`:** Native ARM64-app med Metal GPU-acceleration för Lager 4 (kräver macOS 11.0+).
+
+---
+
+## Licens
+
+Detta projekt är licensierat under **MIT-licensen** — se [LICENSE](LICENSE) för fullständig licenstext.
+
+Copyright © 2026 Patrik Svensk.

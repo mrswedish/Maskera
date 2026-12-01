@@ -2,6 +2,7 @@
   "name": "maskera",
   "private": true,
   "version": "0.6.5",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
